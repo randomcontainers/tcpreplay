@@ -1,0 +1,137 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS source
+RUN apk add --no-cache gpgv xz
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/appneta/tcpreplay/releases/download/v${VERSION}/tcpreplay-${VERSION}.tar.xz /src/
+ADD https://github.com/appneta/tcpreplay/releases/download/v${VERSION}/tcpreplay-${VERSION}.tar.xz.asc /src/
+# Fred Klassen's release signing key, fingerprint 84E4 FA21 5C93 4A7D 97DC 76D5 E9E2 1497 93BD E17E
+COPY keys/tcpreplay-release.gpg /tmp/tcpreplay-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/tcpreplay-release.gpg "tcpreplay-${VERSION}.tar.xz.asc" "tcpreplay-${VERSION}.tar.xz"; \
+    mkdir tcpreplay; \
+    tar -xJf "tcpreplay-${VERSION}.tar.xz" -C tcpreplay --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-eo", "pipefail", "-c"]
+# musl has no fts, which tcpreplay uses to replay every file in a directory;
+# musl-fts provides it. linux-headers is needed for the TX_RING and tun/tap
+# checks.
+RUN apk add --no-cache \
+      build-base \
+      libdnet-dev \
+      libpcap-dev \
+      linux-headers \
+      musl-fts-dev \
+      scanelf
+COPY --link --from=source /src/tcpreplay /src/tcpreplay
+WORKDIR /src/tcpreplay
+ARG JOBS
+# tcpreplay -v pipes packets through tcpdump, which the default image adds at
+# /usr/local/bin/tcpdump. configure only accepts a path that is executable at
+# build time and otherwise turns -v off without failing, so an empty file
+# stands in for tcpdump while it runs. libxdp, liburing and netmap would be
+# linked if found; none of them is installed. lib/strlcpy.c and lib/strlcat.c
+# are under ISC, which the license label leaves out: glibc and musl have both
+# functions, and the build fails if configure ever falls back to these copies.
+# The tests in test/ that run here write to files and need no network
+# interface; the rest of that suite sends on a real one.
+RUN set -eu; \
+    mkdir -p /usr/local/bin; \
+    touch /usr/local/bin/tcpdump; \
+    chmod 0755 /usr/local/bin/tcpdump; \
+    ./configure --prefix=/usr/local --with-tcpdump=/usr/local/bin/tcpdump; \
+    rm /usr/local/bin/tcpdump; \
+    grep -Fqx '#define TCPDUMP_BINARY "/usr/local/bin/tcpdump"' src/config.h; \
+    for macro in HAVE_TCPDUMP ENABLE_VERBOSE HAVE_LIBDNET ENABLE_FRAGROUTE HAVE_PF_PACKET HAVE_TX_RING HAVE_FTS_H HAVE_STRLCPY ENABLE_TCPBRIDGE ENABLE_TCPLIVEPLAY; do \
+      grep -Fqx "#define $macro 1" src/config.h || { echo "configure did not define $macro" >&2; exit 1; }; \
+    done; \
+    for macro in HAVE_LIBXDP HAVE_LIBURING HAVE_LIBBPF HAVE_NETMAP HAVE_PF_RING_PCAP; do \
+      if grep -Fq "#define $macro " src/config.h; then echo "configure defined $macro" >&2; exit 1; fi; \
+    done; \
+    make -j"${JOBS:-$(nproc)}"; \
+    if [ -e lib/libstrl.a ] || [ -n "$(find lib src -name '*strlc*.o' -print -quit)" ]; then \
+      echo "the ISC strlcpy/strlcat copies were compiled" >&2; exit 1; \
+    fi; \
+    make check || { cat test/unit/test-suite.log test/fuzz/test-suite.log; exit 1; }; \
+    make -C test tcpprep tcprewrite tcpcapinfo replay_include replay_exclude replay_unique_ip \
+      || { tail -n 80 test/test.log; exit 1; }; \
+    make install DESTDIR=/out; \
+    rm -rf /out/usr/local/include /out/usr/local/lib /out/usr/local/share; \
+    test "$(ls -A /out/usr/local)" = bin; \
+    bins=''; \
+    for f in /out/usr/local/bin/*; do bins="$bins ${f##*/}"; done; \
+    test "$bins" = ' tcpbridge tcpcapinfo tcpliveplay tcpprep tcpreplay tcpreplay-edit tcprewrite'; \
+    strip --strip-unneeded /out/usr/local/bin/*
+
+ARG BASE_IMAGE
+ARG VERSION
+# runtime-deps lists the so: names the binaries need, minus the libraries
+# built here, plus the packages in runtime-deps.alpine.
+# The source files carry their own copyright notices and licenses; NOTICES
+# keeps every comment with a copyright line that comes before the code of
+# each file in src, lib and libopts. bget.c has no copyright line, so the
+# start of its header, up to the public domain statement, is added by hand.
+# licenses/ holds the LGPL-2.1 text, which gnulib's parse-duration.c and
+# intprops.h name and the tarball lacks.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    set -eu; \
+    /out/usr/local/bin/tcpreplay --version 2> /tmp/tcpreplay-version; \
+    head -n 1 /tmp/tcpreplay-version | grep -Fq "tcpreplay version: ${VERSION} (build "; \
+    meta=/out/usr/local/share/randomcontainers/tcpreplay; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE "$meta/licenses/"; \
+    cp src/fragroute/LICENSE "$meta/licenses/fragroute-LICENSE"; \
+    cp libopts/COPYING.mbsd "$meta/licenses/libopts-COPYING.mbsd"; \
+    cp libopts/COPYING.lgplv3 "$meta/licenses/libopts-COPYING.lgplv3"; \
+    cp /tmp/licenses.extra/* "$meta/licenses/"; \
+    grep -Fq 'Version 2.1, February 1999' "$meta/licenses/LGPL-2.1"; \
+    find src lib libopts -name '*.[ch]' | LC_ALL=C sort | while read -r f; do \
+      awk '!c && /^[ \t]*\/\*/ { c = 1; b = "" } c { b = b $0 "\n"; if (index($0, "*/")) { c = 0; if (b ~ /[Cc]opyright|COPYRIGHT/) printf "%s", b; }; next } NF == 0 || $1 ~ /^(#|\/\/)/ { next } { exit }' \
+        "$f" > /tmp/notice; \
+      if [ -s /tmp/notice ]; then printf '%s:\n\n' "$f"; cat /tmp/notice; echo; fi; \
+    done > "$meta/licenses/NOTICES"; \
+    grep -Fq 'public domain' src/fragroute/bget.c; \
+    { printf '%s:\n\n' src/fragroute/bget.c; sed -n '1,/public domain/p' src/fragroute/bget.c; echo; } >> "$meta/licenses/NOTICES"; \
+    grep -Fq 'The Regents of the University of California' "$meta/licenses/NOTICES"; \
+    grep -Fq 'GNU Lesser General Public License' "$meta/licenses/NOTICES"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/appneta/tcpreplay/releases/download/v${VERSION}/tcpreplay-${VERSION}.tar.xz" \
+      "https://github.com/appneta/tcpreplay/releases/download/v${VERSION}/tcpreplay-${VERSION}.tar.xz.asc" \
+      "https://github.com/randomcontainers/tcpreplay/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "configure: $(sed -n 's/^  \$ \.\/configure //p' config.log)"; \
+      cat /tmp/tcpreplay-version; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | sort -u > /tmp/needed; \
+    grep -q '^libpcap\.so' /tmp/needed; \
+    grep -q '^libdnet\.so' /tmp/needed; \
+    grep -q '^libfts\.so' /tmp/needed; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    test -s /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+COPY --link --from=build /out/usr/local/ /usr/local/
+RUN set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /usr/local/share/randomcontainers/tcpreplay/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "tcpreplay"]
+CMD ["--help"]
