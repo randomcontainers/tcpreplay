@@ -1,0 +1,242 @@
+name: tcpreplay
+title: Tcpreplay
+summary: Replays pcap files onto a network interface at any speed, and rewrites, splits and inspects them. Built from the signed Tcpreplay release.
+homepage: https://tcpreplay.appneta.com/
+# The tools are GPL-3.0 ("version 3 or, with the authors' permission, any
+# later version"); the generated option parsers say version 3 or later. The
+# other terms come from files that are compiled in: the libopts tear-off,
+# used under its BSD-3-Clause option, with gnulib's parse-duration.c and
+# intprops.h (LGPL-2.1-or-later); fragroute (Dug Song), tcpliveplay (Yazan
+# Siam), fakepoll (Nick Mathewson), txring and the jnpr_ether and pppserial
+# tcpedit plugins (BSD-3-Clause); Niels Provos's tree.h (BSD-2-Clause); the
+# Berkeley err.c, queue.h, sll.h and the libpcap part of dlt_names.c
+# (BSD-4-Clause-UC); and John Walker's bget.c memory allocator in fragroute
+# (public domain). OpenBSD's strlcpy and strlcat in lib/ (ISC) are not
+# compiled, because glibc and musl have both functions; the build fails if
+# they ever are, since ISC is not in this label.
+license: GPL-3.0-only AND GPL-3.0-or-later AND LGPL-2.1-or-later AND BSD-2-Clause AND BSD-3-Clause AND BSD-4-Clause-UC AND LicenseRef-Public-Domain
+source-release: true
+upstream:
+  source: github-release
+  repository: appneta/tcpreplay
+  # Release tags look like v4.6.4; betas are pre-releases or have no release.
+  tag-pattern: '^v(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 4.6.4
+  artifact:
+    url: https://github.com/appneta/tcpreplay/releases/download/v{version}/tcpreplay-{version}.tar.xz
+    signature: https://github.com/appneta/tcpreplay/releases/download/v{version}/tcpreplay-{version}.tar.xz.asc
+    sha256: 7f35bd85c4fa2d3127497d531181c1dab4cb77553f91409f1b2afae26e76e624
+image:
+  entrypoint: [tcpreplay]
+  cmd: [--help]
+test:
+  - |
+    for tool in tcpreplay tcpreplay-edit tcpprep tcprewrite tcpcapinfo tcpbridge tcpliveplay; do
+      "$tool" --version 2> "version-$tool.txt"
+      case $tool in
+        tcpreplay-edit) name=tcpreplay ;;
+        *) name=$tool ;;
+      esac
+      # As any user but root, tcpreplay and tcpreplay-edit first warn that
+      # they may need root to see every network interface.
+      grep -Fq "$name version: $VERSION (build " "version-$tool.txt" || {
+        echo "unexpected $tool --version:" >&2; cat "version-$tool.txt" >&2; exit 1; }
+    done
+    for line in 'Verbose printing via tcpdump: enabled' 'Fragroute engine: enabled' \
+      'Packet editing: disabled' 'Injection method: PF_PACKET / TX_RING' \
+      'Not compiled with netmap' 'Not compiled with AF_XDP' 'Not compiled with io_uring'; do
+      grep -Fqx "$line" version-tcpreplay.txt || {
+        echo "tcpreplay --version lacks '$line':" >&2; cat version-tcpreplay.txt >&2; exit 1; }
+    done
+    grep -Eq '^Compiled against libdnet: [0-9]' version-tcpreplay.txt
+    grep -Eq '^Compiled against libpcap: .*1\.[0-9]+\.[0-9]+' version-tcpreplay.txt
+    grep -Fqx 'Packet editing: enabled' version-tcpreplay-edit.txt
+  - |
+    check() {
+      cmp -s "$1" "$2" || { echo "expected:" >&2; cat "$1" >&2; echo "got:" >&2; cat "$2" >&2; exit 1; }
+    }
+    # The capture of the tcpdump tests: an ICMP echo request, a TCP SYN to
+    # port 80 and a DNS query, all from 10.0.0.1 to 10.0.0.2.
+    {
+      printf '\324\303\262\241\002\000\004\000\000\000\000\000\000\000\000\000\377\377\000\000'
+      printf '\001\000\000\000'
+      printf '\000\271\125\151\000\000\000\000\056\000\000\000\056\000\000\000'
+      printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+      printf '\105\000\000\040\000\001\100\000\100\001\046\332\012\000\000\001\012\000\000\002'
+      printf '\010\000\006\372\022\064\000\001\160\151\156\147'
+      printf '\001\271\125\151\000\000\000\000\066\000\000\000\066\000\000\000'
+      printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+      printf '\105\000\000\050\000\002\100\000\100\006\046\314\012\000\000\001\012\000\000\002'
+      printf '\234\100\000\120\000\000\003\350\000\000\000\000\120\002\372\360\000\167\000\000'
+      printf '\002\271\125\151\000\000\000\000\107\000\000\000\107\000\000\000'
+      printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+      printf '\105\000\000\071\000\003\100\000\100\021\046\257\012\000\000\001\012\000\000\002'
+      printf '\317\010\000\065\000\045\067\274\022\064\001\000\000\001\000\000\000\000\000\000'
+      printf '\007\145\170\141\155\160\154\145\003\157\162\147\000\000\001\000\001'
+    } > sample.pcap
+    tcpcapinfo sample.pcap > capinfo.txt
+    {
+      printf '%s\n' 'file size   = 243 bytes' 'magic       = 0xa1b2c3d4 (tcpdump) (little-endian)' \
+        'version     = 2.4' 'thiszone    = 0x00000000' 'sigfigs     = 0x00000000' \
+        'snaplen     = 65535' 'linktype    = 0x00000001'
+      printf 'Packet\tOrigLen\t\tCaplen\t\tTimestamp\tCsum\tNote\n'
+      printf '1\t  46\t\t  46\t\t6955b900.0\t30309\tOK\n'
+      printf '2\t  54\t\t  54\t\t6955b901.0\t3e5f4\tOK\n'
+      printf '3\t  71\t\t  71\t\t6955b902.0\t4c9f3\tOK\n'
+    } > expected.txt
+    check expected.txt capinfo.txt
+    # --write sends to a capture file instead of an interface, which needs no
+    # privileges. Only the snaplen in the file header changes, to 262144.
+    tcpreplay -w replayed.pcap -t sample.pcap > replay.txt
+    grep -Fq 'Actual: 3 packets (171 bytes) sent in ' replay.txt || { cat replay.txt >&2; exit 1; }
+    cmp -l sample.pcap replayed.pcap | awk '{ print $1, $2, $3 }' > header.txt
+    printf '%s\n' '17 377 0' '18 377 0' '19 0 4' > expected.txt
+    check expected.txt header.txt
+    tcpreplay -w stdin.pcap -t - < sample.pcap > stdin.txt
+    cmp replayed.pcap stdin.pcap
+    tcpreplay -w second.pcap -t --include=2 sample.pcap > include.txt
+    tcpcapinfo second.pcap | awk -F '\t' '$NF == "OK"' > records.txt
+    printf '1\t  54\t\t  54\t\t6955b901.0\t3e5f4\tOK\n' > expected.txt
+    check expected.txt records.txt
+    tcpreplay -w loop.pcap -t --loop=2 sample.pcap > loop.txt
+    grep -Fq 'Actual: 6 packets (342 bytes) sent in ' loop.txt || { cat loop.txt >&2; exit 1; }
+    tcpreplay -w unique.pcap -t --loop=2 --unique-ip sample.pcap > unique.txt
+    test "$(wc -c < unique.pcap)" -eq 462
+    if cmp -s loop.pcap unique.pcap; then echo "--unique-ip changed nothing" >&2; exit 1; fi
+  - |
+    check() {
+      cmp -s "$1" "$2" || { echo "expected:" >&2; cat "$1" >&2; echo "got:" >&2; cat "$2" >&2; exit 1; }
+    }
+    # New ports, with the TCP and UDP checksums updated to match.
+    tcprewrite --portmap=80:8080,53000:40053 -i sample.pcap -o mapped.pcap
+    cmp -l sample.pcap mapped.pcap | awk '{ print $1, $2, $3 }' > mapped.txt
+    printf '%s\n' '139 0 37' '140 120 220' '153 0 341' '154 167 66' \
+      '207 317 234' '208 10 165' '213 67 152' '214 274 117' > expected.txt
+    check expected.txt mapped.txt
+    # fragroute cuts the ICMP and UDP packets into 8-byte IP fragments. The
+    # TCP packet is kept whole: its first fragment must hold the 20-byte
+    # header, which rounds up to 24 bytes, more than the packet carries.
+    printf 'ip_frag 8\n' > frag.rules
+    tcprewrite --fragroute=frag.rules -i sample.pcap -o frag.pcap
+    tcpcapinfo frag.pcap | awk -F '\t' '$NF == "OK" { n++ } END { print n + 0 }' > frag.txt
+    printf '8\n' > expected.txt
+    check expected.txt frag.txt
+  - |
+    check() {
+      cmp -s "$1" "$2" || { echo "expected:" >&2; cat "$1" >&2; echo "got:" >&2; cat "$2" >&2; exit 1; }
+    }
+    # A reply for each packet: swap the addresses, then write both captures
+    # into one file and split it by source address.
+    tcprewrite --srcipmap=10.0.0.1/32:10.0.0.2/32 --dstipmap=10.0.0.2/32:10.0.0.1/32 \
+      -i sample.pcap -o reply.pcap
+    cmp -l sample.pcap reply.pcap | awk '{ print $1, $2, $3 }' > reply.txt
+    printf '%s\n' '70 1 2' '74 2 1' '132 1 2' '136 2 1' '202 1 2' '206 2 1' > expected.txt
+    check expected.txt reply.txt
+    tcpreplay -w conversation.pcap -t sample.pcap reply.pcap > conversation.txt
+    tcpprep --cidr=10.0.0.1/32 --pcap=conversation.pcap --cachefile=conversation.cache
+    tcpprep --print-info=conversation.cache > info.txt
+    { printf 'Packet %s -> Primary\n' 1 2 3; printf 'Packet %s -> Secondary\n' 4 5 6; } > split.txt
+    check split.txt info.txt
+    tcpprep --print-stats=conversation.cache > stats.txt
+    printf 'Primary packets:\t3\nSecondary packets:\t3\nSkipped packets:\t0\n%s\nTotal packets:\t\t6\n' \
+      '------------------------------' > expected.txt
+    check expected.txt stats.txt
+    # With the cache, --endpoints gives each direction its own address.
+    tcprewrite --cachefile=conversation.cache --endpoints=192.0.2.10:192.0.2.20 \
+      -i conversation.pcap -o endpoints.pcap
+    tcpprep --cidr=192.0.2.10/32 --pcap=endpoints.pcap --cachefile=client.cache
+    tcpprep --print-info=client.cache > client.txt
+    check split.txt client.txt
+    tcpprep --cidr=192.0.2.20/32 --pcap=endpoints.pcap --cachefile=server.cache
+    tcpprep --print-info=server.cache > server.txt
+    { printf 'Packet %s -> Secondary\n' 1 2 3; printf 'Packet %s -> Primary\n' 4 5 6; } > expected.txt
+    check expected.txt server.txt
+  - |
+    # A directory argument replays every file in it.
+    mkdir -p captures
+    cp sample.pcap captures/a.pcap
+    cp mapped.pcap captures/b.pcap
+    tcpreplay -w directory.pcap -t captures > directory.txt
+    grep -Fq 'Actual: 6 packets (342 bytes) sent in ' directory.txt || { cat directory.txt >&2; exit 1; }
+    # Listing interfaces needs no privileges, unlike sending on them.
+    tcpreplay --listnics > interfaces.txt
+    test "$(head -n 1 interfaces.txt)" = 'Available network interfaces:'
+    grep -Fqx any interfaces.txt || { cat interfaces.txt >&2; exit 1; }
+examples:
+  - title: Replay a capture onto the host's eth0 at 10 Mbit/s
+    command: docker run --rm --user 0 --cap-add NET_RAW --network host -v "$PWD:/work:ro" ghcr.io/randomcontainers/tcpreplay --intf1=eth0 --mbps=10 capture.pcap
+  - title: Replay a capture five times as fast as possible inside the network namespace of a container named sensor
+    command: docker run --rm --user 0 --cap-add NET_RAW --network container:sensor -v "$PWD:/work:ro" ghcr.io/randomcontainers/tcpreplay --intf1=eth0 --topspeed --loop=5 capture.pcap
+  - title: Map port 80 to 8080 in a capture file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint tcprewrite ghcr.io/randomcontainers/tcpreplay --portmap=80:8080 --infile=capture.pcap --outfile=rewritten.pcap
+  - title: Split a capture into client and server traffic
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint tcpprep ghcr.io/randomcontainers/tcpreplay --auto=bridge --pcap=capture.pcap --cachefile=capture.cache
+combos:
+  - with: [tcpdump]
+    default: true
+    base: tcpreplay
+    summary: Tcpreplay with tcpdump, which decodes packets as tcpreplay sends them (-v) and reads the files tcprewrite writes.
+    test:
+      - |
+        {
+          printf '\324\303\262\241\002\000\004\000\000\000\000\000\000\000\000\000\377\377\000\000'
+          printf '\001\000\000\000'
+          printf '\000\271\125\151\000\000\000\000\056\000\000\000\056\000\000\000'
+          printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+          printf '\105\000\000\040\000\001\100\000\100\001\046\332\012\000\000\001\012\000\000\002'
+          printf '\010\000\006\372\022\064\000\001\160\151\156\147'
+          printf '\001\271\125\151\000\000\000\000\066\000\000\000\066\000\000\000'
+          printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+          printf '\105\000\000\050\000\002\100\000\100\006\046\314\012\000\000\001\012\000\000\002'
+          printf '\234\100\000\120\000\000\003\350\000\000\000\000\120\002\372\360\000\167\000\000'
+          printf '\002\271\125\151\000\000\000\000\107\000\000\000\107\000\000\000'
+          printf '\002\000\000\000\000\002\002\000\000\000\000\001\010\000'
+          printf '\105\000\000\071\000\003\100\000\100\021\046\257\012\000\000\001\012\000\000\002'
+          printf '\317\010\000\065\000\045\067\274\022\064\001\000\000\001\000\000\000\000\000\000'
+          printf '\007\145\170\141\155\160\154\145\003\157\162\147\000\000\001\000\001'
+        } > sample.pcap
+        printf '%s\n' 'IP 10.0.0.1 > 10.0.0.2: ICMP echo request, id 4660, seq 1, length 12' \
+          'IP 10.0.0.1.40000 > 10.0.0.2.80: Flags [S], seq 1000, win 64240, length 0' \
+          'IP 10.0.0.1.53000 > 10.0.0.2.53: 4660+ A? example.org. (29)' > expected.txt
+        # -v pipes every packet through /usr/local/bin/tcpdump as it is sent.
+        tcpreplay -v -w sent.pcap -t sample.pcap > decoded.txt
+        while read -r line; do
+          grep -Fq "$line" decoded.txt || { echo "tcpreplay -v did not print '$line':" >&2; cat decoded.txt >&2; exit 1; }
+        done < expected.txt
+        tcpdump -t -n -r sent.pcap > sent.txt
+        cmp -s expected.txt sent.txt || { echo "expected:" >&2; cat expected.txt >&2; echo "got:" >&2; cat sent.txt >&2; exit 1; }
+      - |
+        # tcpdump reads what tcprewrite wrote, checksums included.
+        tcprewrite --portmap=80:8080,53000:40053 -i sample.pcap -o mapped.pcap
+        tcpdump -t -n -r mapped.pcap > mapped.txt
+        printf '%s\n' 'IP 10.0.0.1 > 10.0.0.2: ICMP echo request, id 4660, seq 1, length 12' \
+          'IP 10.0.0.1.40000 > 10.0.0.2.8080: Flags [S], seq 1000, win 64240, length 0' \
+          'IP 10.0.0.1.40053 > 10.0.0.2.53: 4660+ A? example.org. (29)' > expected.txt
+        cmp -s expected.txt mapped.txt || { echo "expected:" >&2; cat expected.txt >&2; echo "got:" >&2; cat mapped.txt >&2; exit 1; }
+        tcpdump -t -n -vv -r mapped.pcap > checksums.txt
+        grep -Fq 'cksum 0xe136 (correct)' checksums.txt || { cat checksums.txt >&2; exit 1; }
+        grep -Fq '[udp sum ok]' checksums.txt || { cat checksums.txt >&2; exit 1; }
+        if grep -Eq 'bad cksum|incorrect' checksums.txt; then cat checksums.txt >&2; exit 1; fi
+      - |
+        # The same conversation as in the tcpreplay tests, with each
+        # direction moved to its own address.
+        tcprewrite --srcipmap=10.0.0.1/32:10.0.0.2/32 --dstipmap=10.0.0.2/32:10.0.0.1/32 \
+          -i sample.pcap -o reply.pcap
+        tcpreplay -w conversation.pcap -t sample.pcap reply.pcap > conversation.txt
+        tcpprep --cidr=10.0.0.1/32 --pcap=conversation.pcap --cachefile=conversation.cache
+        tcprewrite --cachefile=conversation.cache --endpoints=192.0.2.10:192.0.2.20 \
+          -i conversation.pcap -o endpoints.pcap
+        tcpdump -t -n -r endpoints.pcap > endpoints.txt
+        printf '%s\n' 'IP 192.0.2.10 > 192.0.2.20: ICMP echo request, id 4660, seq 1, length 12' \
+          'IP 192.0.2.10.40000 > 192.0.2.20.80: Flags [S], seq 1000, win 64240, length 0' \
+          'IP 192.0.2.10.53000 > 192.0.2.20.53: 4660+ A? example.org. (29)' \
+          'IP 192.0.2.20 > 192.0.2.10: ICMP echo request, id 4660, seq 1, length 12' \
+          'IP 192.0.2.20.40000 > 192.0.2.10.80: Flags [S], seq 1000, win 64240, length 0' \
+          'IP 192.0.2.20.53000 > 192.0.2.10.53: 4660+ A? example.org. (29)' > expected.txt
+        cmp -s expected.txt endpoints.txt || { echo "expected:" >&2; cat expected.txt >&2; echo "got:" >&2; cat endpoints.txt >&2; exit 1; }
+        tcpdump -t -n -vv -r endpoints.pcap > checksums.txt
+        test "$(grep -c 'cksum 0x905a (correct)' checksums.txt)" -eq 2 || { cat checksums.txt >&2; exit 1; }
+        test "$(grep -c 'udp sum ok' checksums.txt)" -eq 2 || { cat checksums.txt >&2; exit 1; }
+        if grep -Eq 'bad cksum|incorrect' checksums.txt; then cat checksums.txt >&2; exit 1; fi
